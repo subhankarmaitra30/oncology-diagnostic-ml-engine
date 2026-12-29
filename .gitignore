@@ -1,0 +1,22 @@
+# Local data caches & serialized model artifacts
+data/raw/*
+data/processed/*
+*.parquet
+*.joblib
+*.pkl
+
+# Python & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+
+# Jupyter & Editor clutter
+.ipynb_checkpoints/
+.vscode/
+.DS_Store
