@@ -1,3 +1,4 @@
-# Keep rendered notebooks viewable while reporting true core package language (100% Python)
-*.ipynb linguist-documentation
+# Exclude notebooks from language stats while keeping them rendered on GitHub
+*.ipynb linguist-detectable=false linguist-documentation=true
 notebooks/*.py linguist-generated=true
+*.py linguist-detectable=true
