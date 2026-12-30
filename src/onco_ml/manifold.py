@@ -12,6 +12,7 @@ Evaluates:
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 
 import numpy as np
@@ -99,6 +100,10 @@ def audit_manifold_geometry(
     # 1. Linear PCA 2D baseline
     embeddings["PCA (2D)"] = PCA(n_components=2, random_state=random_state).fit_transform(X_scaled)
 
+    umap_extra: dict[str, object] = {}
+    if "compatibility_layout" in inspect.signature(umap.UMAP.__init__).parameters:
+        umap_extra["compatibility_layout"] = True
+
     # 2. UMAP neighborhood sensitivity sweep (deterministic n_jobs=1)
     for k in umap_neighbors:
         reducer = umap.UMAP(
@@ -107,6 +112,7 @@ def audit_manifold_geometry(
             n_components=2,
             random_state=random_state,
             n_jobs=1,
+            **umap_extra,
         )
         embeddings[f"UMAP (k={k})"] = reducer.fit_transform(X_scaled)
 
@@ -118,6 +124,7 @@ def audit_manifold_geometry(
         densmap=True,
         random_state=random_state,
         n_jobs=1,
+        **umap_extra,
     )
     embeddings["densMAP (k=15)"] = dens_reducer.fit_transform(X_scaled)
 
