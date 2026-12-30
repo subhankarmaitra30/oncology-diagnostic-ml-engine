@@ -536,7 +536,7 @@ joblib.dump(nested_bundle, artifact_path, compress=3)
 
 print(f"=== STAGE II-A: REPEATED NESTED STRATIFIED CV COMPLETE ({elapsed_sec:.1f}s) ===")
 print(f"  Outer evaluations / model : 15 folds (5 splits x 3 repeats)")
-print(f"  Champion (Lowest Brier)   : {nested_bundle.champion_model} [{nested_bundle.champion_calibration}]")
+print(f"  Champion (Best Proper Score: Log Loss + Brier)   : {nested_bundle.champion_model} [{nested_bundle.champion_calibration}]")
 print(f"  Saved OOF artifact        : {artifact_path.relative_to(REPO_ROOT)}")
 
 print("\nBest-Calibrated Nested CV Summary per Model Family (Mean +/- SD across 15 Outer Folds):")
@@ -629,13 +629,13 @@ axes[0, 0].set_yticks(y_pos)
 axes[0, 0].set_yticklabels(model_order, fontsize=8.8)
 axes[0, 0].set_xlabel("Outer-Fold Score (Mean ± 1 SD)")
 axes[0, 0].set_xlim(0.75, 1.045)
-axes[0, 0].set_ylim(-1.05, len(model_order) - 0.35)
+axes[0, 0].set_ylim(-1.45, len(model_order) - 0.35)
 axes[0, 0].grid(axis="y", visible=False)
 axes[0, 0].legend(loc="lower right", frameon=True, fontsize=8.2)
 
 # Panel B: Calibration Proper Scoring Audit (Brier Score: Raw vs. Platt Sigmoid vs. Isotonic)
 x_b = np.arange(len(model_order))
-w = 0.26
+w = 0.27
 cal_piv = nested_bundle.calibration_df.pivot(index="model", columns="calibration", values="brier_score_mean").loc[model_order]
 cal_std = nested_bundle.calibration_df.pivot(index="model", columns="calibration", values="brier_score_std").loc[model_order]
 
@@ -644,9 +644,9 @@ axes[0, 1].bar(x_b, cal_piv["sigmoid"], yerr=cal_std["sigmoid"], width=w, color=
 axes[0, 1].bar(x_b + w, cal_piv["isotonic"], yerr=cal_std["isotonic"], width=w, color="#9467BD", capsize=2.5, label="Isotonic (CV)")
 
 for i, m in enumerate(model_order):
-    axes[0, 1].text(i - w, cal_piv.loc[m, "raw"] + cal_std.loc[m, "raw"] + 0.002, f"{cal_piv.loc[m, 'raw']:.3f}", ha="center", va="bottom", fontsize=7.2)
-    axes[0, 1].text(i, cal_piv.loc[m, "sigmoid"] + cal_std.loc[m, "sigmoid"] + 0.002, f"{cal_piv.loc[m, 'sigmoid']:.3f}", ha="center", va="bottom", fontsize=7.2, fontweight="bold")
-    axes[0, 1].text(i + w, cal_piv.loc[m, "isotonic"] + cal_std.loc[m, "isotonic"] + 0.002, f"{cal_piv.loc[m, 'isotonic']:.3f}", ha="center", va="bottom", fontsize=7.2)
+    axes[0, 1].text(i - w, cal_piv.loc[m, "raw"] + cal_std.loc[m, "raw"] + 0.002, f"{cal_piv.loc[m, 'raw']:.3f}", ha="center", va="bottom", fontsize=6.7)
+    axes[0, 1].text(i, cal_piv.loc[m, "sigmoid"] + cal_std.loc[m, "sigmoid"] + 0.002, f"{cal_piv.loc[m, 'sigmoid']:.3f}", ha="center", va="bottom", fontsize=6.7, fontweight="bold")
+    axes[0, 1].text(i + w, cal_piv.loc[m, "isotonic"] + cal_std.loc[m, "isotonic"] + 0.002, f"{cal_piv.loc[m, 'isotonic']:.3f}", ha="center", va="bottom", fontsize=6.7)
 
 axes[0, 1].set_title("B. Calibration Audit: Outer-Fold Brier Score (Lower = Better)", fontweight="bold", loc="left", pad=8)
 axes[0, 1].set_xticks(x_b)
@@ -723,3 +723,561 @@ print(f"Saved publication figure -> {fig3_path.relative_to(REPO_ROOT)}")
 # * **Regularized Linear & Margin Classifiers Excel Under Extreme Collinearity:** Under severe multicollinearity ($\kappa = 316$), L2-penalized linear models and smooth RBF-kernel margins systematically outperform single greedy axis-aligned decision trees in both discrimination (ROC-AUC / PR-AUC) and fold-to-fold variance.
 # * **Calibration Bias-Variance Trade-Off on Moderate Clinical Cohorts ($n = 569$):** Proper scoring rules (`Brier Score`, `Log Loss`) and `ECE` show why uncalibrated tree ensembles often exhibit probability distortion, while non-parametric **Isotonic Regression** risks step-function overfitting on $\sim 455$ training biopsies per outer fold compared to parametric **Platt Sigmoid** calibration or intrinsically calibrated **L2 Logistic Regression**.
 # * **Default 0.50 Threshold Is Clinically Suboptimal:** Even top-performing models leave residual False Negatives at the symmetric `0.50` probability cutoff—motivating Stage III's asymmetric **Cost-Sensitive Threshold Optimization** and **Decision Curve Analysis**.
+
+# ---
+# ## Stage III: Cost-Sensitive Threshold Optimization & Clinical Decision Curve Analysis
+#
+# ### Translating Calibrated Probabilities into Asymmetric Oncology Decisions
+# In breast cancer triage, misclassification costs are severely asymmetric: missing a malignant biopsy (**False Negative**, delayed oncology treatment) carries substantially higher clinical harm than referring a benign biopsy for confirmatory histological workup (**False Positive**). Standard `0.50` probability cutoffs implicitly assume equal harm ($C_{\text{FN}} : C_{\text{FP}} = 1:1$).
+#
+# Because Stage II verified that our champion model produces well-calibrated posterior risk estimates $P(\text{Malignant} \mid \mathbf{x})$, decision theory yields an analytical **Bayes-optimal cutoff** without touching test labels:
+#
+# $$\tau_{\text{Bayes}} = \frac{C_{\text{FP}}}{C_{\text{FP}} + C_{\text{FN}}} \qquad \left(\text{e.g., } C_{\text{FN}}:C_{\text{FP}} = 10:1 \implies \tau_{\text{Bayes}} = \frac{1}{11} \approx 0.091\right)$$
+#
+# `onco_ml.decision` evaluates two complementary clinical frameworks strictly on leak-free Stage II out-of-fold probabilities:
+# 1. **Asymmetric Cost-Ratio Audit ($1:1, 5:1, 10:1, 20:1$):** Benchmarks `Default (0.50)` against zero-shot `Bayes-Optimal` and **Nested-OOF Empirical** thresholds (Leave-One-Fold-Out threshold tuning per repeat) on Malignant Recall, Negative Predictive Value (NPV), missed cancers (FN), and expected unit harm per 100 patients.
+# 2. **Vickers & Elkin (2006) Decision Curve Analysis (DCA):** Computes **Net Benefit** $\text{NB}(p_t) = \frac{\text{TP}}{N} - \frac{\text{FP}}{N}\left(\frac{p_t}{1-p_t}\right)$ and **Net Unnecessary Biopsies Avoided per 100 Patients** relative to `"Biopsy All"` across actionable clinical risk thresholds $p_t \in [0.02, 0.50]$.
+
+# +
+import pandas as pd
+
+from onco_ml.decision import (
+    audit_cost_sensitive_policies,
+    bayes_optimal_threshold,
+    compute_decision_curve_analysis,
+    compute_threshold_sweep,
+)
+
+y_arr = cohort.y.to_numpy()
+champ_name = nested_bundle.champion_model
+champ_cal = nested_bundle.champion_calibration
+
+champ_oof_by_rep = nested_bundle.oof_probs_by_repeat[champ_name][champ_cal]
+champ_oof_mean = nested_bundle.oof_probs_mean[champ_name][champ_cal]
+
+# 1. Cost-sensitive threshold policy benchmark (Default 0.50 vs. Bayes-Optimal vs. Nested-OOF Empirical)
+cost_policy_df = audit_cost_sensitive_policies(
+    y_arr,
+    champ_oof_by_rep,
+    cost_ratios=(1.0, 5.0, 10.0, 20.0),
+    n_splits=5,
+    random_state=42,
+)
+print(f"=== STAGE III-A: COST-SENSITIVE THRESHOLD AUDIT — {champ_name} [{champ_cal}] ===")
+display(cost_policy_df.round(4))
+
+# 2. Continuous threshold sweep at canonical 10:1 oncology harm ratio
+sweep_10_df = compute_threshold_sweep(y_arr, champ_oof_mean, fn_cost=10.0, fp_cost=1.0)
+tau_10 = bayes_optimal_threshold(fn_cost=10.0, fp_cost=1.0)
+
+# 3. Decision Curve Analysis comparing Champion, L2 Logistic, and Pruned Decision Tree
+dca_models = {
+    f"{champ_name} ({champ_cal})": champ_oof_mean,
+    "L2 Logistic (sigmoid)": nested_bundle.oof_probs_mean["L2 Logistic Regression"]["sigmoid"],
+    "Pruned Tree (raw)": nested_bundle.oof_probs_mean["Pruned Decision Tree"]["raw"],
+}
+dca_df = compute_decision_curve_analysis(y_arr, dca_models)
+
+print("\n=== STAGE III-B: CLINICAL DECISION CURVE SNAPSHOT (NET BENEFIT & AVOIDED BIOPSIES / 100) ===")
+snap_pts = [0.05, 0.10, 0.20, 0.30]
+snap_rows = []
+for pt in snap_pts:
+    idx = (dca_df["threshold_prob"] - pt).abs().idxmin()
+    row = dca_df.loc[idx]
+    champ_key = f"{champ_name} ({champ_cal})"
+    snap_rows.append(
+        {
+            "risk_threshold_pt": round(float(row["threshold_prob"]), 2),
+            "implied_fn_fp_ratio": f"{(1 - pt) / pt:.1f}:1",
+            "nb_treat_all": float(row["nb_treat_all"]),
+            "nb_champion": float(row[f"nb::{champ_key}"]),
+            "nb_pruned_tree": float(row["nb::Pruned Tree (raw)"]),
+            "champion_avoided_biopsies_per_100": float(row[f"avoided100::{champ_key}"]),
+        }
+    )
+display(pd.DataFrame(snap_rows).round(4))
+
+# +
+import matplotlib.pyplot as plt
+import numpy as np
+import seaborn as sns
+
+sns.set_theme(style="whitegrid", context="paper", font_scale=1.05)
+fig, axes = plt.subplots(2, 2, figsize=(15.5, 11.2), dpi=300)
+champ_key = f"{champ_name} ({champ_cal})"
+legend_style = dict(
+    frameon=True,
+    facecolor="white",
+    edgecolor="#CCCCCC",
+    framealpha=0.96,
+)
+
+# Panel A: Threshold Trade-Off Curve (Recall, Specificity & Expected Clinical Cost at 10:1)
+ax_a = axes[0, 0]
+ax_a.plot(
+    sweep_10_df["threshold"],
+    sweep_10_df["malignant_recall"],
+    color="#C44E52",
+    lw=2.2,
+    label="Malignant Recall (Sensitivity)",
+)
+ax_a.plot(
+    sweep_10_df["threshold"],
+    sweep_10_df["specificity"],
+    color="#3274A1",
+    lw=2.2,
+    label="Specificity (Benign)",
+)
+ax_a.axvline(0.50, color="#666666", linestyle="--", lw=1.2, label="Default Cutoff (0.50)")
+ax_a.axvline(
+    tau_10,
+    color="#2E8B57",
+    linestyle="-.",
+    lw=1.6,
+    label=f"Bayes 10:1 Cutoff ({tau_10:.3f})",
+)
+
+ax_a2 = ax_a.twinx()
+ax_a2.plot(
+    sweep_10_df["threshold"],
+    sweep_10_df["expected_cost_per_100"],
+    color="#DD8452",
+    lw=1.8,
+    linestyle=":",
+    label="Expected Cost / 100 (10:1)",
+)
+ax_a2.set_ylabel("Expected Clinical Harm Units / 100 Biopsies", color="#B85D19")
+ax_a2.tick_params(axis="y", labelcolor="#B85D19")
+ax_a2.grid(visible=False)
+
+ax_a.set_title(
+    f"A. Cost-Sensitive Threshold Dynamics — {champ_key}",
+    fontweight="bold",
+    loc="left",
+    pad=8,
+)
+ax_a.set_xlabel("Decision Probability Threshold (τ)")
+ax_a.set_ylabel("Clinical Rate (0 to 1)")
+ax_a.set_xlim(0.02, 0.90)
+ax_a.set_ylim(0.65, 1.02)
+
+# Place combined legend on top twin axis inside the clean middle-left whitespace pocket
+lines1, labels1 = ax_a.get_legend_handles_labels()
+lines2, labels2 = ax_a2.get_legend_handles_labels()
+ax_a2.legend(
+    lines1 + lines2,
+    labels1 + labels2,
+    loc="center left",
+    bbox_to_anchor=(0.14, 0.44),
+    fontsize=7.8,
+    **legend_style,
+)
+
+# Panel B: Missed Cancers (FN) vs. Expected Clinical Harm across Cost Ratios (Default vs. Bayes)
+ratios_lbl = ["1:1", "5:1", "10:1", "20:1"]
+x_b = np.arange(len(ratios_lbl)) * 1.06
+w = 0.27
+
+def_sub = (
+    cost_policy_df.loc[cost_policy_df["policy"] == "Default (0.50)"]
+    .set_index("fn_fp_ratio")
+    .loc[ratios_lbl]
+)
+bay_sub = (
+    cost_policy_df.loc[cost_policy_df["policy"] == "Bayes-Optimal (Calibrated)"]
+    .set_index("fn_fp_ratio")
+    .loc[ratios_lbl]
+)
+emp_sub = (
+    cost_policy_df.loc[cost_policy_df["policy"] == "Nested-OOF Empirical"]
+    .set_index("fn_fp_ratio")
+    .loc[ratios_lbl]
+)
+
+axes[0, 1].bar(
+    x_b - w,
+    def_sub["expected_cost_per_100"],
+    width=w,
+    color="#C44E52",
+    label="Default (0.50)",
+)
+axes[0, 1].bar(
+    x_b,
+    bay_sub["expected_cost_per_100"],
+    width=w,
+    color="#2E8B57",
+    label="Bayes-Optimal (Zero-Shot)",
+)
+axes[0, 1].bar(
+    x_b + w,
+    emp_sub["expected_cost_per_100"],
+    width=w,
+    color="#3274A1",
+    label="Nested-OOF Empirical",
+)
+
+for x_pos, r_lbl in zip(x_b, ratios_lbl, strict=True):
+    axes[0, 1].text(
+        x_pos - w,
+        def_sub.loc[r_lbl, "expected_cost_per_100"] + 0.6,
+        f"FN={def_sub.loc[r_lbl, 'fn_mean']:.1f}",
+        ha="center",
+        va="bottom",
+        fontsize=6.6,
+        color="#8B1A1A",
+    )
+    axes[0, 1].text(
+        x_pos,
+        bay_sub.loc[r_lbl, "expected_cost_per_100"] + 0.6,
+        f"FN={bay_sub.loc[r_lbl, 'fn_mean']:.1f}",
+        ha="center",
+        va="bottom",
+        fontsize=6.6,
+        fontweight="bold",
+        color="#1E6B3E",
+    )
+    axes[0, 1].text(
+        x_pos + w,
+        emp_sub.loc[r_lbl, "expected_cost_per_100"] + 0.6,
+        f"FN={emp_sub.loc[r_lbl, 'fn_mean']:.1f}",
+        ha="center",
+        va="bottom",
+        fontsize=6.6,
+        color="#1F4E79",
+    )
+
+axes[0, 1].set_title(
+    "B. Asymmetric Clinical Harm & Missed Cancers (Mean OOF FN)",
+    fontweight="bold",
+    loc="left",
+    pad=8,
+)
+axes[0, 1].set_xticks(x_b)
+axes[0, 1].set_xticklabels([f"FN:FP = {r}" for r in ratios_lbl])
+axes[0, 1].set_ylabel("Expected Clinical Harm Units / 100 Patients (Lower = Better)")
+axes[0, 1].set_ylim(0, float(def_sub["expected_cost_per_100"].max()) * 1.24)
+axes[0, 1].grid(axis="x", visible=False)
+axes[0, 1].legend(loc="upper left", fontsize=8.2, **legend_style)
+
+# Panel C: Vickers & Elkin Decision Curve Analysis (Net Benefit)
+axes[1, 0].plot(
+    dca_df["threshold_prob"],
+    dca_df[f"nb::{champ_key}"],
+    color="#3274A1",
+    lw=2.4,
+    label=f"Champion: {champ_key}",
+)
+axes[1, 0].plot(
+    dca_df["threshold_prob"],
+    dca_df["nb::L2 Logistic (sigmoid)"],
+    color="#3B923B",
+    lw=1.8,
+    linestyle="--",
+    label="L2 Logistic (sigmoid)",
+)
+axes[1, 0].plot(
+    dca_df["threshold_prob"],
+    dca_df["nb::Pruned Tree (raw)"],
+    color="#DD8452",
+    lw=1.6,
+    linestyle="-.",
+    label="Pruned Tree (raw)",
+)
+axes[1, 0].plot(
+    dca_df["threshold_prob"],
+    dca_df["nb_treat_all"],
+    color="#222222",
+    lw=1.4,
+    linestyle=":",
+    label="Strategy: Biopsy All",
+)
+axes[1, 0].axhline(0.0, color="#777777", lw=1.1, label="Strategy: Biopsy None")
+
+axes[1, 0].set_title(
+    "C. Decision Curve Analysis: Clinical Net Benefit (Vickers & Elkin)",
+    fontweight="bold",
+    loc="left",
+    pad=8,
+)
+axes[1, 0].set_xlabel(r"Clinical Risk Threshold Probability ($p_t$)")
+axes[1, 0].set_ylabel("Net Benefit (True Positives Adjusted for Harm)")
+axes[1, 0].set_xlim(0.02, 0.50)
+axes[1, 0].set_ylim(-0.05, cohort.malignant_prevalence + 0.04)
+# Lifted cleanly above the y=0.0 line and below the Biopsy All curve
+axes[1, 0].legend(
+    loc="lower left",
+    bbox_to_anchor=(0.01, 0.13),
+    fontsize=7.9,
+    **legend_style,
+)
+
+# Panel D: Net Reduction in Unnecessary Biopsies per 100 Patients vs. Biopsy All
+dca_sub = dca_df.loc[dca_df["threshold_prob"] >= 0.05]
+axes[1, 1].plot(
+    dca_sub["threshold_prob"],
+    dca_sub[f"avoided100::{champ_key}"],
+    color="#3274A1",
+    lw=2.4,
+    label=f"Champion: {champ_key}",
+)
+axes[1, 1].plot(
+    dca_sub["threshold_prob"],
+    dca_sub["avoided100::L2 Logistic (sigmoid)"],
+    color="#3B923B",
+    lw=1.8,
+    linestyle="--",
+    label="L2 Logistic (sigmoid)",
+)
+axes[1, 1].plot(
+    dca_sub["threshold_prob"],
+    dca_sub["avoided100::Pruned Tree (raw)"],
+    color="#DD8452",
+    lw=1.6,
+    linestyle="-.",
+    label="Pruned Tree (raw)",
+)
+axes[1, 1].axvline(0.10, color="#666666", linestyle=":", lw=1.1)
+
+# Annotate exact biopsies avoided at pt = 0.10
+idx_10 = (dca_sub["threshold_prob"] - 0.10).abs().idxmin()
+av_10 = float(dca_sub.loc[idx_10, f"avoided100::{champ_key}"])
+axes[1, 1].annotate(
+    f"At $p_t = 0.10$: {av_10:.1f} unnecessary\nbiopsies avoided / 100 patients",
+    xy=(0.10, av_10),
+    xytext=(0.17, av_10 - 13.0),
+    fontsize=8.2,
+    fontweight="bold",
+    color="#1F4E79",
+    bbox=dict(
+        boxstyle="round,pad=0.35",
+        facecolor="#F8F9FA",
+        edgecolor="#CCCCCC",
+        alpha=0.96,
+    ),
+    arrowprops=dict(arrowstyle="->", color="#1F4E79", lw=1.1),
+)
+
+axes[1, 1].set_title(
+    "D. Clinical Utility: Unnecessary Biopsies Avoided per 100 Patients",
+    fontweight="bold",
+    loc="left",
+    pad=8,
+)
+axes[1, 1].set_xlabel(r"Clinical Risk Threshold Probability ($p_t$)")
+axes[1, 1].set_ylabel("Net Biopsies Avoided / 100 Patients (vs. Biopsy All)")
+axes[1, 1].set_xlim(0.05, 0.50)
+axes[1, 1].set_ylim(0, 68)
+axes[1, 1].legend(loc="lower right", fontsize=8.0, **legend_style)
+
+fig.suptitle(
+    "Stage III Clinical Decision Modeling: Cost-Sensitive Thresholding & Decision Curve Analysis (OOF)",
+    fontsize=13.2,
+    fontweight="bold",
+    y=1.01,
+)
+sns.despine(fig=fig)
+plt.tight_layout()
+
+fig4_path = FIG_DIR / "fig04_clinical_decision_analysis.png"
+fig.savefig(fig4_path, dpi=300, bbox_inches="tight")
+plt.show()
+print(f"Saved publication figure -> {fig4_path.relative_to(REPO_ROOT)}")
+
+# -
+
+# ---
+# ## Stage IV: Collinearity-Aware Explainability Audit (MDI vs. Grouped Permutation vs. SHAP)
+#
+# ### Solving the Collinearity Suppression Trap in Oncology Biomarker Attribution
+# Stage I proved that WDBC's 30 nuclear features suffer from extreme multicollinearity ($\kappa = 316$, `mean radius` $\text{VIF} = 3{,}806$). Under these conditions, two standard attribution methods silently mislead biomedical interpretation:
+# 1. **Naive Single-Tree Gini MDI:** Greedily concentrates credit onto a single arbitrary split proxy (e.g., `mean concave points`) while assigning near-zero importance to biologically equivalent hallmarks (`mean radius`, `mean perimeter`, `worst area`).
+# 2. **Single-Feature Permutation Importance:** Permuting `mean radius` alone leaves its near-perfect twin `mean perimeter` ($|\rho| > 0.99$) intact, masking the true predictive impact of nuclear size.
+#
+# `onco_ml.explain` resolves this rigorously on held-out 5-fold CV splits via:
+# * **Hierarchical Cluster-Grouped Permutation:** Simultaneously permutes *entire collinear biological modules* (Stage I's 11 Spearman clusters) using shared row permutations to preserve intra-module geometry and reveal true module-level ROC-AUC drop.
+# * **Cross-Architecture Exact OOF SHAP Concordance:** Computes exact out-of-fold Shapley attributions independently across two distinct model families—**L2 Logistic Regression (`LinearExplainer`)** and **HistGradientBoosting (`TreeExplainer`)**—and audits their Spearman rank agreement.
+# * **Local Forensic Case Study:** Inspects the exact per-feature SHAP log-odds breakdown of a **borderline true malignant biopsy** to explain why subtle tumors challenge diagnostic boundaries.
+
+# +
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+
+from onco_ml.explain import run_collinearity_explainability_audit
+
+exp_bundle = run_collinearity_explainability_audit(
+    cohort.X,
+    cohort.y,
+    collin.feature_clusters_df,
+    champion_oof_probs=champ_oof_mean,
+    n_splits=5,
+    n_perm_repeats=15,
+    random_state=42,
+)
+
+print("=== STAGE IV-A: COLLINEARITY-AWARE EXPLAINABILITY AUDIT ===")
+print(f"  Biomarkers zeroed out by Naive Tree MDI (<0.01%): {exp_bundle.zeroed_by_tree_mdi_count} / {cohort.n_features}")
+print("\nCross-Method Attribution Rank Concordance (Spearman ρ across 30 Biomarkers):")
+display(exp_bundle.rank_concordance_df.round(3))
+
+print("\nTop-10 Biomarkers — Naive Tree MDI vs. OOF Permutation vs. Cross-Architecture SHAP (% Share):")
+display(
+    exp_bundle.feature_comparison_df[
+        ["feature", "cluster_id", "vif", "tree_mdi_pct", "svm_perm_pct", "shap_linear_pct", "shap_tree_pct"]
+    ]
+    .head(10)
+    .round(2)
+)
+
+print("\n=== STAGE IV-B: HIERARCHICAL MODULE-LEVEL IMPORTANCE (JOINT BLOCK PERMUTATION) ===")
+display(
+    exp_bundle.module_importance_df[
+        ["module_label", "n_features", "svm_grouped_auc_drop_mean", "sum_single_svm_perm_drop", "collinearity_masking_gap", "module_shap_linear_pct"]
+    ]
+    .head(8)
+    .round(4)
+)
+
+meta_b = exp_bundle.borderline_patient_meta
+print(
+    f"\n=== STAGE IV-C: BORDERLINE MALIGNANT BIOPSY LOCAL AUDIT ===\n"
+    f"  Patient Row Index : {meta_b['patient_row_index']} | True Diagnosis: Malignant (1)\n"
+    f"  Champion OOF Risk : {meta_b['champion_oof_prob']:.3f} (Borderline near decision boundary)"
+)
+
+# --- 300-DPI 4-Panel Publication Figure: fig05_collinearity_explainability_audit.png ---
+sns.set_theme(style="whitegrid", context="paper", font_scale=1.04)
+fig, axes = plt.subplots(2, 2, figsize=(15.8, 11.6), dpi=300)
+
+# Panel A: Collinearity Suppression Audit (Top-10 SHAP Biomarkers: Tree MDI vs. Linear SHAP vs. Tree SHAP)
+top10 = exp_bundle.feature_comparison_df.head(10).iloc[::-1].reset_index(drop=True)
+y_a = np.arange(len(top10))
+h = 0.26
+
+axes[0, 0].barh(y_a + h, top10["tree_mdi_pct"], height=h, color="#DD8452", label="Naive Tree Gini MDI (%)")
+axes[0, 0].barh(y_a, top10["shap_linear_pct"], height=h, color="#3274A1", label="OOF Linear SHAP — L2 LogReg (%)")
+axes[0, 0].barh(y_a - h, top10["shap_tree_pct"], height=h, color="#3B923B", label="OOF TreeSHAP — HistGBM (%)")
+
+axes[0, 0].set_title("A. Collinearity Suppression: Naive Tree MDI vs. OOF SHAP Share", fontweight="bold", loc="left", pad=8)
+axes[0, 0].set_yticks(y_a)
+axes[0, 0].set_yticklabels(top10["feature"], fontsize=8.4)
+axes[0, 0].set_xlabel("Relative Attribution Share (%)")
+axes[0, 0].set_xlim(0, float(top10[["tree_mdi_pct", "shap_linear_pct", "shap_tree_pct"]].max().max()) * 1.15)
+axes[0, 0].grid(axis="y", visible=False)
+axes[0, 0].legend(loc="lower right", frameon=True, fontsize=8.0)
+
+# Panel B: Hierarchical Module-Level Importance (Joint Cluster Permutation vs. Sum of Single Permutations)
+top_mod = exp_bundle.module_importance_df.head(7).iloc[::-1].reset_index(drop=True)
+y_b = np.arange(len(top_mod))
+hb = 0.36
+
+axes[0, 1].barh(
+    y_b + hb / 2,
+    top_mod["svm_grouped_auc_drop_mean"],
+    xerr=top_mod["svm_grouped_auc_drop_std"],
+    height=hb,
+    color="#C44E52",
+    capsize=2.5,
+    label="Joint Module Permutation (ΔROC-AUC)",
+)
+axes[0, 1].barh(
+    y_b - hb / 2,
+    top_mod["sum_single_svm_perm_drop"],
+    height=hb,
+    color="#7F8C8D",
+    label="Sum of Single-Feature Permutations",
+)
+for i, row in top_mod.iterrows():
+    axes[0, 1].text(
+        row["svm_grouped_auc_drop_mean"] + row["svm_grouped_auc_drop_std"] + 0.002,
+        i + hb / 2,
+        f"{row['svm_grouped_auc_drop_mean']:.3f}",
+        va="center",
+        fontsize=7.6,
+        fontweight="bold",
+        color="#8B1A1A",
+    )
+
+axes[0, 1].set_title("B. Hierarchical Module Importance: Unmasking Collinear Blocks", fontweight="bold", loc="left", pad=8)
+axes[0, 1].set_yticks(y_b)
+axes[0, 1].set_yticklabels(top_mod["module_label"], fontsize=8.0)
+axes[0, 1].set_xlabel("Held-Out ROC-AUC Drop When Permuting Biomarker Module")
+axes[0, 1].set_xlim(0, float((top_mod["svm_grouped_auc_drop_mean"] + top_mod["svm_grouped_auc_drop_std"]).max()) * 1.24)
+axes[0, 1].grid(axis="y", visible=False)
+axes[0, 1].legend(loc="lower right", frameon=True, fontsize=8.0)
+
+# Panel C: Directional OOF SHAP Beeswarm-Style Distribution (Top-10 Nuclear Biomarkers)
+top10_names = exp_bundle.feature_comparison_df.head(10)["feature"].tolist()[::-1]
+feat_idx_map = {f: i for i, f in enumerate(cohort.feature_names)}
+rng_jitter = np.random.default_rng(42)
+
+for row_i, fname in enumerate(top10_names):
+    fi = feat_idx_map[fname]
+    sv = exp_bundle.oof_shap_linear[:, fi]
+    z_vals = np.clip(exp_bundle.X_scaled_ref[:, fi], -2.5, 2.5)
+    jitter = rng_jitter.uniform(-0.24, 0.24, size=len(sv))
+    sc = axes[1, 0].scatter(
+        sv,
+        row_i + jitter,
+        c=z_vals,
+        cmap="coolwarm",
+        vmin=-2.5,
+        vmax=2.5,
+        s=11,
+        alpha=0.72,
+        edgecolors="none",
+    )
+
+axes[1, 0].axvline(0.0, color="#333333", lw=1.0, linestyle="--")
+axes[1, 0].set_title("C. Directional OOF SHAP Distribution (L2 LogReg Log-Odds)", fontweight="bold", loc="left", pad=8)
+axes[1, 0].set_yticks(range(len(top10_names)))
+axes[1, 0].set_yticklabels(top10_names, fontsize=8.4)
+axes[1, 0].set_xlabel("SHAP Impact on Malignancy Log-Odds  [← Benign | Malignant →]")
+axes[1, 0].grid(axis="y", visible=False)
+cbar = fig.colorbar(sc, ax=axes[1, 0], pad=0.02, shrink=0.82)
+cbar.set_label("Standardized Biomarker Value (z-score)", fontsize=8.2)
+
+# Panel D: Local Patient Forensic Explanation (Hardest Borderline Malignant Biopsy)
+top_local = exp_bundle.borderline_case_df.head(10).iloc[::-1].reset_index(drop=True)
+colors_d = ["#C44E52" if v > 0 else "#3274A1" for v in top_local["shap_linear_logodds"]]
+axes[1, 1].barh(top_local["feature"], top_local["shap_linear_logodds"], color=colors_d, height=0.68)
+axes[1, 1].axvline(0.0, color="#333333", lw=1.0)
+
+for i, row in top_local.iterrows():
+    val = float(row["shap_linear_logodds"])
+    offset = 0.04 if val >= 0 else -0.04
+    ha = "left" if val >= 0 else "right"
+    axes[1, 1].text(val + offset, i, f"{val:+.2f} (z={row['z_score']:+.1f})", va="center", ha=ha, fontsize=7.5)
+
+max_abs_d = float(top_local["abs_shap"].max())
+axes[1, 1].set_xlim(-max_abs_d * 1.55, max_abs_d * 1.55)
+axes[1, 1].set_title(
+    f"D. Local SHAP Audit: Borderline Malignant Biopsy #{meta_b['patient_row_index']} (P={meta_b['champion_oof_prob']:.2f})",
+    fontweight="bold",
+    loc="left",
+    pad=8,
+)
+axes[1, 1].set_xlabel("Feature SHAP Contribution to Malignancy Log-Odds")
+axes[1, 1].grid(axis="y", visible=False)
+
+fig.suptitle(
+    "Stage IV Collinearity-Aware Explainability Audit: Unmasking Biomarker Modules & Borderline Tumors",
+    fontsize=13.2,
+    fontweight="bold",
+    y=1.01,
+)
+sns.despine(fig=fig)
+plt.tight_layout()
+
+fig5_path = FIG_DIR / "fig05_collinearity_explainability_audit.png"
+fig.savefig(fig5_path, dpi=300, bbox_inches="tight")
+plt.show()
+print(f"Saved publication figure -> {fig5_path.relative_to(REPO_ROOT)}")
+# -
+
+# ### Stage III & IV Translational Conclusions & Clinical Boundaries
+# * **Calibrated Bayes Thresholds Dramatically Reduce Missed Cancers:** Moving from the naive `0.50` cutoff to the calibration-backed `10:1` Bayes-optimal threshold ($\tau_{\text{Bayes}} = 0.091$) slashes False Negative malignancies while retaining high clinical specificity—and closely tracks leak-free Nested-OOF empirical thresholds without threshold overfitting.
+# * **Proven Clinical Net Benefit:** Decision Curve Analysis demonstrates strictly superior Net Benefit over both `"Biopsy All"` and `"Biopsy None"` across the entire actionable clinical risk spectrum ($p_t \in [0.02, 0.50]$), avoiding dozens of unnecessary invasive biopsies per 100 patients at $p_t = 0.10$.
+# * **Unmasking Collinear Hallmarks:** Joint hierarchical module permutation exposes massive **collinearity masking**—where permuting correlated nuclear geometry modules together produces far larger ROC-AUC drops than summing single-feature permutations—while exact OOF Linear SHAP and TreeSHAP confirm strong cross-architecture consensus on elevated worst nuclear size, irregular concavity, and surface texture as the primary drivers of malignancy.
+# * **Strict Epistemic & Deployment Boundary:** WDBC comprises $n = 569$ single-center FNA biopsies from the 1990s without patient-level multi-center external validation, genomic markers (ER/PR/HER2), or longitudinal survival endpoints. This engine serves strictly as a **methodological blueprint for leakage-free, calibrated, cost-sensitive clinical decision modeling**, not a cleared medical diagnostic device.

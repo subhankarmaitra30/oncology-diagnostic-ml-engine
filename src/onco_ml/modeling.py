@@ -2,24 +2,26 @@
 
 Benchmarks five distinct model families inside strictly isolated scikit-learn Pipelines:
   1. Cost-Complexity Pruned Decision Tree
-  2. L2-Regularized Logistic Regression
-  3. RBF Kernel Support Vector Machine
+  2. L2-Regularized Logistic Regression (native scikit-learn 1.10+ alpha regularization API)
+  3. RBF Kernel Support Vector Machine (raw decision-margin vs. single-pass Platt/Isotonic)
   4. Random Forest
   5. Histogram-Based Gradient Boosting
 
 Evaluates discrimination (ROC-AUC, PR-AUC, Malignant Recall, Specificity, F1) and calibration
 fidelity (Brier Score, Log Loss, Expected Calibration Error [ECE]) across Raw, Platt Sigmoid,
-and Isotonic post-hoc calibration strictly on untouched outer folds, and exports leak-free
-out-of-fold probabilities for Stage III clinical decision analysis.
+and Isotonic post-hoc calibration strictly on untouched outer folds, and selects the clinical
+champion by lowest outer-fold Log Loss to penalize catastrophic tail overconfidence.
 """
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy.special import expit
 from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
@@ -90,7 +92,15 @@ def expected_calibration_error(
 
 
 def build_model_specs(random_state: int = 42) -> list[ModelSpec]:
-    """Define five diverse clinical diagnostic pipelines with principled tuning grids."""
+    """Define five diverse clinical diagnostic pipelines with zero-deprecation 1.10+ APIs."""
+    # scikit-learn 1.10 deprecated LogisticRegression(C=...) in favor of alpha = 1 / C
+    lr_params = inspect.signature(LogisticRegression.__init__).parameters
+    lr_grid: dict[str, list[Any]] = (
+        {"clf__alpha": [100.0, 20.0, 5.0, 1.0, 0.2, 0.05]}
+        if "alpha" in lr_params
+        else {"clf__C": [0.01, 0.05, 0.2, 1.0, 5.0, 20.0]}
+    )
+
     return [
         ModelSpec(
             name="Pruned Decision Tree",
@@ -120,9 +130,7 @@ def build_model_specs(random_state: int = 42) -> list[ModelSpec]:
                     ),
                 ]
             ),
-            param_grid={
-                "clf__C": [0.01, 0.05, 0.2, 1.0, 5.0, 20.0],
-            },
+            param_grid=lr_grid,
         ),
         ModelSpec(
             name="RBF-SVM",
@@ -133,7 +141,6 @@ def build_model_specs(random_state: int = 42) -> list[ModelSpec]:
                         "clf",
                         SVC(
                             kernel="rbf",
-                            probability=True,
                             random_state=random_state,
                         ),
                     ),
@@ -185,6 +192,13 @@ def build_model_specs(random_state: int = 42) -> list[ModelSpec]:
     ]
 
 
+def _predict_raw_probability(estimator: Pipeline, X_te: np.ndarray) -> np.ndarray:
+    """Extract raw uncalibrated positive-class probability (or logistic-transformed SVM margin)."""
+    if hasattr(estimator, "predict_proba"):
+        return np.asarray(estimator.predict_proba(X_te)[:, 1], dtype=np.float64)
+    return np.asarray(expit(estimator.decision_function(X_te)), dtype=np.float64)
+
+
 def _evaluate_binary_predictions(
     y_true: np.ndarray,
     y_prob: np.ndarray,
@@ -223,11 +237,7 @@ def run_nested_cv_benchmark(
     random_state: int = 42,
     n_jobs: int = 4,
 ) -> NestedCVBundle:
-    """Execute leakage-free Repeated Nested Stratified CV + post-hoc calibration benchmark.
-
-    Every preprocessing step (StandardScaler), hyperparameter grid search, and probability
-    calibrator (Platt Sigmoid / Isotonic) is fit exclusively inside each outer training split.
-    """
+    """Execute leakage-free Repeated Nested Stratified CV + single-pass calibration benchmark."""
     X_arr = X.to_numpy(dtype=np.float64)
     y_arr = y.to_numpy(dtype=np.int8)
     n_samples = len(y_arr)
@@ -276,24 +286,26 @@ def run_nested_cv_benchmark(
             best_est = grid.best_estimator_
             best_params_log[spec.name].append(dict(grid.best_params_))
 
-            # 1. Raw (uncalibrated) outer-fold probabilities
-            prob_raw = best_est.predict_proba(X_te)[:, 1]
+            # 1. Raw (uncalibrated) outer-fold probabilities / expit(margin) for SVC
+            prob_raw = _predict_raw_probability(best_est, X_te)
 
-            # 2. Post-hoc Platt Sigmoid calibration (fit strictly inside outer training fold)
+            # 2. Single-pass Platt Sigmoid calibration (ensemble=False fits on all inner OOF scores)
             cal_sig = CalibratedClassifierCV(
                 estimator=clone(best_est),
                 method="sigmoid",
                 cv=inner_cv,
+                ensemble=False,
                 n_jobs=n_jobs,
             )
             cal_sig.fit(X_tr, y_tr)
             prob_sig = cal_sig.predict_proba(X_te)[:, 1]
 
-            # 3. Post-hoc Isotonic calibration (fit strictly inside outer training fold)
+            # 3. Single-pass Isotonic calibration
             cal_iso = CalibratedClassifierCV(
                 estimator=clone(best_est),
                 method="isotonic",
                 cv=inner_cv,
+                ensemble=False,
                 n_jobs=n_jobs,
             )
             cal_iso.fit(X_tr, y_tr)
@@ -313,7 +325,6 @@ def run_nested_cv_benchmark(
                     }
                 )
 
-    # Verify zero unpredicted OOF cells across all repeats and models
     oof_mean: dict[str, dict[str, np.ndarray]] = {}
     for model_name, cal_dict in oof_by_repeat.items():
         oof_mean[model_name] = {}
@@ -326,7 +337,6 @@ def run_nested_cv_benchmark(
 
     fold_metrics_df = pd.DataFrame(fold_records)
 
-    # Aggregate full calibration audit table (all 5 models x 3 calibration variants)
     agg_cols = [
         "roc_auc",
         "pr_auc",
@@ -344,20 +354,19 @@ def run_nested_cv_benchmark(
     )
     cal_agg.columns = [f"{c[0]}_{c[1]}" if c[1] else c[0] for c in cal_agg.columns.to_flat_index()]
 
-    # Select each model's best-calibrated variant by lowest outer-fold Brier Score
+    # Clinical selection gate: lowest Log Loss (penalizes catastrophic 0/1 tail overconfidence)
     calibration_df = cal_agg.sort_values(
-        ["brier_score_mean", "roc_auc_mean"], ascending=[True, False]
+        ["log_loss_mean", "brier_score_mean"], ascending=[True, True]
     ).reset_index(drop=True)
 
     summary_df = (
-        calibration_df.sort_values(["brier_score_mean", "roc_auc_mean"], ascending=[True, False])
+        calibration_df.sort_values(["log_loss_mean", "brier_score_mean"], ascending=[True, True])
         .groupby("model", as_index=False, sort=False)
         .first()
-        .sort_values(["roc_auc_mean", "brier_score_mean"], ascending=[False, True])
+        .sort_values(["roc_auc_mean", "log_loss_mean"], ascending=[False, True])
         .reset_index(drop=True)
     )
 
-    # Champion selection: highest PR-AUC / ROC-AUC with best proper scoring rule (lowest Brier)
     champion_row = calibration_df.iloc[0]
     champion_model = str(champion_row["model"])
     champion_cal = str(champion_row["calibration"])
@@ -380,17 +389,15 @@ def audit_naive_vs_nested_optimism(
     nested_bundle: NestedCVBundle,
     random_state: int = 42,
 ) -> pd.DataFrame:
-    """Quantify empirical optimism from naive full-cohort tuning & unpruned trees vs. Nested CV."""
+    """Quantify empirical optimism from naive full-cohort tuning vs. strict Nested CV."""
     X_arr = X.to_numpy(dtype=np.float64)
     y_arr = y.to_numpy(dtype=np.int8)
 
-    # Naive leaky pattern: scale on full dataset, then GridSearchCV on full dataset and take best_score_
     X_leaky_scaled = StandardScaler().fit_transform(X_arr)
     cv_5 = StratifiedKFold(n_splits=5, shuffle=True, random_state=random_state)
 
     rows = []
     for spec in build_model_specs(random_state=random_state):
-        # Extract classifier only if scaler already applied globally (mimicking leaky tutorial)
         est = clone(spec.pipeline)
         grid = GridSearchCV(est, spec.param_grid, scoring="roc_auc", cv=cv_5, n_jobs=4)
         grid.fit(X_leaky_scaled, y_arr)
