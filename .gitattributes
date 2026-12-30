@@ -1,0 +1,3 @@
+# Keep rendered notebooks viewable while reporting true core package language (100% Python)
+*.ipynb linguist-documentation
+notebooks/*.py linguist-generated=true

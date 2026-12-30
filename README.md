@@ -1,11 +1,11 @@
 # Oncology Diagnostic ML Engine
 
 [![CI — Oncology Diagnostic ML Engine](https://github.com/subhankarmaitra30/oncology-diagnostic-ml-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/subhankarmaitra30/oncology-diagnostic-ml-engine/actions/workflows/ci.yml)
-[![Python 3.12](https://shields.io)](https://www.python.org/downloads/)
-[![uv](https://shields.io)](https://github.com/astral-sh/uv)
-[![Ruff](https://shields.io)](https://github.com/astral-sh/ruff)
-[![Pytest](https://shields.io)](tests/test_onco_ml.py)
-[![License: MIT](https://shields.io)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![uv](https://img.shields.io/badge/uv-locked-DE5FE9?logo=astral&logoColor=white)](https://docs.astral.sh/uv/)
+[![Ruff](https://img.shields.io/badge/code%20style-Ruff-D7FF64?logo=ruff&logoColor=black)](https://docs.astral.sh/ruff/)
+[![Coverage 99%](https://img.shields.io/badge/coverage-99%25-brightgreen)](tests/test_onco_ml.py)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **Leakage-free Repeated Nested Cross-Validation, post-hoc probability calibration (Platt Sigmoid vs. Isotonic), cost-sensitive clinical decision modeling (Bayes Thresholding & Vickers–Elkin Decision Curve Analysis), collinearity-aware SHAP/module explainability, and 30D manifold/clustering geometry auditing on breast cancer nuclear morphology.**
 
@@ -69,6 +69,9 @@ Contrasts naive single-tree Gini suppression (`9/30` features zeroed; `46.4%` du
 
 ```text
 oncology-diagnostic-ml-engine/
+├── .gitattributes                  # Linguist rules (100% Python stats; notebooks kept rendered)
+├── CITATION.cff                    # Machine-readable academic citation (GitHub Cite button)
+├── docs/MODEL_CARD.md              # Clinical AI Model Card (intended use, metrics & caveats)
 ├── .github/workflows/ci.yml                     # uv-native GitHub Actions CI (Ruff lint/format + >=90% pytest-cov)
 ├── notebooks/
 │   ├── 01_oncology_diagnostic_ml_engine.ipynb   # End-to-end narrative research workflow
@@ -121,6 +124,11 @@ Open `notebooks/01_oncology_diagnostic_ml_engine.ipynb`, select **`Python (onco_
 The WDBC dataset consists of $n = 569$ single-center FNA digital pathology biopsies from the 1990s without multi-center external cohorts, molecular receptor status (ER/PR/HER2), or longitudinal clinical survival endpoints. Accordingly, `onco_ml` is strictly a methodological blueprint for leakage-free, calibrated, cost-sensitive clinical ML engineering—not a clinically validated or cleared medical diagnostic device.
 
 ---
+
+## Model Card & Academic Citation
+
+* Full clinical transparency and subgroup/calibration caveats are documented in **[`docs/MODEL_CARD.md`](docs/MODEL_CARD.md)**.
+* To cite this framework in academic work, use GitHub's **Cite this repository** button (powered by [`CITATION.cff`](CITATION.cff)).
 
 ## License
 
